@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Hub Barcode Scanner</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0b1530;color:#fff;font-family:Arial,Helvetica,sans-serif}
+body{display:flex;flex-direction:column}
+.top{padding:10px 14px;background:#101d42;display:flex;align-items:center;gap:10px}
+.top b{font-size:15px;flex:1}
+.top button{border:0;border-radius:8px;padding:8px 12px;font-size:14px;font-weight:700;cursor:pointer}
+#torch{display:none;background:#ffc83d;color:#222}
+#close{background:#e5484d;color:#fff}
+.drv{padding:8px 14px;background:#16275a;font-size:14px;font-weight:700;min-height:36px}
+.box{position:relative;flex:1;min-height:0;background:#000;overflow:hidden}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#reader{position:absolute;inset:0;display:none}
+.frame{position:absolute;left:8%;right:8%;top:26%;bottom:26%;border:3px solid rgba(255,255,255,.85);border-radius:14px;box-shadow:0 0 0 9999px rgba(0,0,0,.35);pointer-events:none}
+.line{position:absolute;left:10%;right:10%;top:50%;height:2px;background:#ff3b3b;box-shadow:0 0 8px #ff3b3b;animation:sw 1.6s ease-in-out infinite;pointer-events:none}
+@keyframes sw{0%,100%{transform:translateY(-70px)}50%{transform:translateY(70px)}}
+.info{padding:10px 14px 16px;background:#101d42;text-align:center}
+#st{font-size:15px;font-weight:700;min-height:22px}
+#st.ok{color:#5be08a} #st.bad{color:#ff7b7b} #st.warn{color:#ffc83d} #st.info{color:#9ec3ff}
+#last{font-size:20px;font-weight:800;margin-top:4px;word-break:break-all;min-height:26px}
+#n{font-size:13px;color:#9fb0d6;margin-top:2px}
+.flash{animation:fl .5s}
+@keyframes fl{0%{background:#1f8f4e}100%{background:#101d42}}
+</style>
+</head>
+<body>
+<div class="top"><b>&#128247; Hub Barcode Scanner</b><button id="torch" type="button">&#128294; Light</button><button id="close" type="button">Close</button></div>
+<div class="drv" id="drv">Connecting to the dashboard...</div>
+<div class="box"><video id="video" playsinline muted autoplay></video><div id="reader"></div><div class="frame"></div><div class="line"></div></div>
+<div class="info" id="info"><div id="st" class="info">Starting camera...</div><div id="last"></div><div id="n">0 added in this camera session</div></div>
+<script>
+(function(){
+  var SL=String.fromCharCode(47);
+  var FORMATS=['code_128','code_39','code_93','ean_13','ean_8','itf','codabar','qr_code','data_matrix'];
+  var $=function(id){return document.getElementById(id);};
+  var origin=''; try{ origin=new URLSearchParams(location.search).get('o')||''; }catch(e){}
+  if(!/^https:/.test(origin)) origin='';
+  var running=false, stream=null, raf=0, h5=null, count=0, lastCode='', lastSeen=0, acked=false, wake=null;
+
+  function say(t,c){ var e=$('st'); e.className=c||'info'; e.textContent=t; }
+  function beep(ok){
+    try{ var C=window.AudioContext||window.webkitAudioContext; if(!C) return; beep.c=beep.c||new C();
+      var o=beep.c.createOscillator(), g=beep.c.createGain(); o.connect(g); g.connect(beep.c.destination);
+      o.frequency.value=ok?1100:300; g.gain.value=.15; o.start(); o.stop(beep.c.currentTime+(ok?.12:.3)); }catch(e){}
+  }
+  function send(msg){
+    if(!window.opener||window.opener.closed||!origin) return false;
+    msg.hub='scan'; try{ window.opener.postMessage(msg,origin); return true; }catch(e){ return false; }
+  }
+  /* answers from the dashboard */
+  window.addEventListener('message',function(e){
+    var d=e.data; if(!d||d.hub!=='ack'||e.origin!==origin) return;
+    acked=true; if(d.driver) $('drv').textContent=d.driver;
+    if(d.code){
+      $('last').textContent=d.code;
+      if(d.t==='ok'){ count++; $('n').textContent=count+' added in this camera session'; beep(true); try{ navigator.vibrate&&navigator.vibrate(60); }catch(x){} }
+      else { beep(false); try{ navigator.vibrate&&navigator.vibrate([60,60,60]); }catch(x){} }
+      say(d.s||'', d.t||'info');
+      var i=$('info'); i.classList.remove('flash'); void i.offsetWidth; i.classList.add('flash');
+    }
+  });
+  function handshake(){
+    if(!window.opener){ $('drv').textContent='Open this scanner from the dashboard (Second Level Scanning, Camera button).'; return; }
+    if(!origin){ $('drv').textContent='Missing dashboard address. Open this scanner from the dashboard Camera button.'; return; }
+    send({type:'ready'});
+    var tries=0, t=setInterval(function(){ if(acked||++tries>10){ clearInterval(t); if(!acked) $('drv').textContent='The dashboard did not answer. Keep the dashboard tab open, then tap Camera again.'; return; } send({type:'ready'}); },1500);
+  }
+  /* one barcode: same barcode still in view is ignored, a barcode that left the view and came back is sent again */
+  function found(code){
+    code=String(code||'').trim(); if(!code) return;
+    var now=Date.now(), same=(code===lastCode&&now-lastSeen<1800); lastSeen=now; if(same) return;
+    lastCode=code; $('last').textContent=code;
+    if(!send({type:'code',code:code})){ say('Not connected to the dashboard. Keep the dashboard tab open and tap Camera again.','bad'); beep(false); }
+    else say('Sent '+code+'...','info');
+  }
+  function loadLib(){
+    return new Promise(function(res,rej){
+      if(window.Html5Qrcode) return res();
+      var u=['https:'+SL+SL+'cdn.jsdelivr.net'+SL+'npm'+SL+'html5-qrcode@2.3.8'+SL+'html5-qrcode.min.js','https:'+SL+SL+'cdnjs.cloudflare.com'+SL+'ajax'+SL+'libs'+SL+'html5-qrcode'+SL+'2.3.8'+SL+'html5-qrcode.min.js'];
+      (function next(){ var x=u.shift(); if(!x) return rej(new Error('lib')); var s=document.createElement('script'); s.src=x; s.onload=res; s.onerror=next; document.head.appendChild(s); })();
+    });
+  }
+  async function native(){
+    var sup=FORMATS; try{ var s=await BarcodeDetector.getSupportedFormats(); sup=FORMATS.filter(function(f){return s.indexOf(f)>=0;}); }catch(e){}
+    var det=new BarcodeDetector({formats:sup});
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});
+    var v=$('video'); v.srcObject=stream; await v.play();
+    try{ var tr=stream.getVideoTracks()[0], caps=tr.getCapabilities&&tr.getCapabilities();
+      if(caps&&caps.focusMode&&caps.focusMode.indexOf('continuous')>=0) tr.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(function(){});
+      if(caps&&caps.torch){ var on=false, b=$('torch'); b.style.display='inline-block'; b.onclick=function(){ on=!on; tr.applyConstraints({advanced:[{torch:on}]}).catch(function(){}); }; } }catch(e){}
+    say('Point the camera at a barcode','info');
+    var busy=false;
+    (function tick(){ if(!running) return;
+      if(!busy&&v.readyState>=2){ busy=true; det.detect(v).then(function(r){ r.forEach(function(c){ found(c.rawValue); }); }).catch(function(){}).then(function(){ busy=false; }); }
+      raf=requestAnimationFrame(tick); })();
+  }
+  async function fallback(){
+    await loadLib();
+    $('video').style.display='none'; $('reader').style.display='block';
+    var F=window.Html5QrcodeSupportedFormats, cfg={verbose:false};
+    if(F) cfg.formatsToSupport=[F.CODE_128,F.CODE_39,F.CODE_93,F.EAN_13,F.EAN_8,F.ITF,F.QR_CODE,F.DATA_MATRIX];
+    h5=new Html5Qrcode('reader',cfg);
+    await h5.start({facingMode:'environment'},{fps:12,qrbox:function(w,h){ return {width:Math.floor(w*.85),height:Math.floor(h*.4)}; }},function(t){ found(t); },function(){});
+    say('Point the camera at a barcode','info');
+  }
+  function stop(){
+    running=false; cancelAnimationFrame(raf);
+    if(stream){ stream.getTracks().forEach(function(x){ x.stop(); }); stream=null; }
+    if(h5){ var h=h5; h5=null; try{ h.stop().then(function(){ h.clear(); }).catch(function(){}); }catch(e){} }
+    try{ wake&&wake.release(); }catch(e){}
+  }
+  async function start(){
+    if(running) return; running=true;
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){ running=false; say('This browser cannot use the camera here. Open the page with Chrome (or Safari on iPhone) over https.','warn'); return; }
+    try{ if(navigator.wakeLock) wake=await navigator.wakeLock.request('screen'); }catch(e){}
+    try{ if('BarcodeDetector' in window) await native(); else await fallback(); }
+    catch(e){ stop(); say(e&&e.name==='NotAllowedError'?'Camera is blocked. Allow camera access for this page in the browser settings, then reload.':'Could not start the camera ('+((e&&e.message)||e)+').','warn'); }
+  }
+  $('close').onclick=function(){ stop(); try{ window.close(); }catch(e){} say('Scanner stopped. You can close this tab.','info'); };
+  document.addEventListener('visibilitychange',function(){ if(document.hidden){ stop(); } else if(!running){ start(); } });
+  window.addEventListener('pagehide',stop);
+  handshake(); start();
+})();
+</script>
+</body>
+</html>
