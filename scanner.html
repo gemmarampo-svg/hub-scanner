@@ -13,6 +13,8 @@ body{display:flex;flex-direction:column}
 .top button{border:0;border-radius:8px;padding:8px 12px;font-size:14px;font-weight:700;cursor:pointer}
 #torch{display:none;background:#ffc83d;color:#222}
 #close{background:#e5484d;color:#fff}
+#photo{background:#2b4aa0;color:#fff;display:inline-block;border-radius:8px;padding:8px 12px;font-size:14px;font-weight:700;cursor:pointer}
+#file{display:none}
 .drv{padding:8px 14px;background:#16275a;font-size:14px;font-weight:700;min-height:36px}
 .box{position:relative;flex:1;min-height:0;background:#000;overflow:hidden}
 video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
@@ -30,7 +32,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 </style>
 </head>
 <body>
-<div class="top"><b>&#128247; Hub Barcode Scanner</b><button id="torch" type="button">&#128294; Light</button><button id="close" type="button">Close</button></div>
+<div class="top"><b>&#128247; Hub Barcode Scanner</b><button id="torch" type="button">&#128294; Light</button><label id="photo" for="file">&#128248; Photo</label><input id="file" type="file" accept="image/*" capture="environment"><button id="close" type="button">Close</button></div>
 <div class="drv" id="drv">Connecting to the dashboard...</div>
 <div class="box"><video id="video" playsinline muted autoplay></video><div id="reader"></div><div class="frame"></div><div class="line"></div></div>
 <div class="info" id="info"><div id="st" class="info">Starting camera...</div><div id="last"></div><div id="n">0 added in this camera session</div></div>
@@ -41,7 +43,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
   var $=function(id){return document.getElementById(id);};
   var origin=''; try{ origin=new URLSearchParams(location.search).get('o')||''; }catch(e){}
   if(!/^https:/.test(origin)) origin='';
-  var running=false, stream=null, raf=0, h5=null, count=0, lastCode='', lastSeen=0, acked=false, wake=null;
+  var running=false, stream=null, raf=0, h5=null, zr=null, count=0, lastCode='', lastSeen=0, acked=false, wake=null;
 
   function say(t,c){ var e=$('st'); e.className=c||'info'; e.textContent=t; }
   function beep(ok){
@@ -86,6 +88,31 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
       (function next(){ var x=u.shift(); if(!x) return rej(new Error('lib')); var s=document.createElement('script'); s.src=x; s.onload=res; s.onerror=next; document.head.appendChild(s); })();
     });
   }
+  function loadZX(){
+    return new Promise(function(res,rej){
+      if(window.ZXing) return res();
+      var u=['https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js','https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js'];
+      (function next(){ var x=u.shift(); if(!x) return rej(new Error('lib')); var s=document.createElement('script'); s.src=x; s.onload=res; s.onerror=next; document.head.appendChild(s); })();
+    });
+  }
+  /* focus + light controls for whichever camera stream is running */
+  function trackTools(st){
+    try{ var tr=st.getVideoTracks()[0], caps=tr.getCapabilities&&tr.getCapabilities();
+      if(caps&&caps.focusMode&&caps.focusMode.indexOf('continuous')>=0) tr.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(function(){});
+      if(caps&&caps.torch){ var on=false, b=$('torch'); b.style.display='inline-block'; b.onclick=function(){ on=!on; tr.applyConstraints({advanced:[{torch:on}]}).catch(function(){}); }; } }catch(e){}
+  }
+  /* iPhone / Safari / Firefox: ZXing reads 1D barcodes (Code 128) much better than the html5-qrcode engine, and we ask for a sharper image */
+  async function zx(){
+    await loadZX();
+    var Z=window.ZXing, hints=new Map();
+    hints.set(Z.DecodeHintType.POSSIBLE_FORMATS,[Z.BarcodeFormat.CODE_128,Z.BarcodeFormat.CODE_39,Z.BarcodeFormat.CODE_93,Z.BarcodeFormat.EAN_13,Z.BarcodeFormat.EAN_8,Z.BarcodeFormat.ITF,Z.BarcodeFormat.CODABAR,Z.BarcodeFormat.QR_CODE,Z.BarcodeFormat.DATA_MATRIX]);
+    hints.set(Z.DecodeHintType.TRY_HARDER,true);
+    zr=new Z.BrowserMultiFormatReader(hints,100);
+    var v=$('video'); v.style.display='block'; $('reader').style.display='none'; v.setAttribute('playsinline',''); v.setAttribute('webkit-playsinline',''); v.muted=true;
+    await zr.decodeFromConstraints({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}},v,function(r){ if(r) found(r.getText()); });
+    stream=v.srcObject; trackTools(stream);
+    say('Point the camera at a barcode','info');
+  }
   async function native(){
     var sup=FORMATS; try{ var s=await BarcodeDetector.getSupportedFormats(); sup=FORMATS.filter(function(f){return s.indexOf(f)>=0;}); }catch(e){}
     var det=new BarcodeDetector({formats:sup});
@@ -101,17 +128,22 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
       raf=requestAnimationFrame(tick); })();
   }
   async function fallback(){
+    try{ await zx(); return; }
+    catch(e){ if(e&&(e.name==='NotAllowedError'||e.name==='PermissionDeniedError'||e.name==='NotFoundError')) throw e; if(zr){ try{ zr.reset(); }catch(x){} zr=null; } stream=null; }
     await loadLib();
     $('video').style.display='none'; $('reader').style.display='block';
     var F=window.Html5QrcodeSupportedFormats, cfg={verbose:false};
     if(F) cfg.formatsToSupport=[F.CODE_128,F.CODE_39,F.CODE_93,F.EAN_13,F.EAN_8,F.ITF,F.QR_CODE,F.DATA_MATRIX];
+    cfg.useBarCodeDetectorIfSupported=true;
     h5=new Html5Qrcode('reader',cfg);
-    await h5.start({facingMode:'environment'},{fps:12,qrbox:function(w,h){ return {width:Math.floor(w*.85),height:Math.floor(h*.4)}; }},function(t){ found(t); },function(){});
+    await h5.start({facingMode:'environment'},{fps:12,videoConstraints:{facingMode:'environment',width:{ideal:1920},height:{ideal:1080}},qrbox:function(w,h){ return {width:Math.floor(w*.85),height:Math.floor(h*.4)}; }},function(t){ found(t); },function(){});
     say('Point the camera at a barcode','info');
   }
   function stop(){
     running=false; cancelAnimationFrame(raf);
     if(stream){ stream.getTracks().forEach(function(x){ x.stop(); }); stream=null; }
+    if(zr){ try{ zr.reset(); }catch(e){} zr=null; }
+    $('torch').style.display='none';
     if(h5){ var h=h5; h5=null; try{ h.stop().then(function(){ h.clear(); }).catch(function(){}); }catch(e){} }
     try{ wake&&wake.release(); }catch(e){}
   }
@@ -122,6 +154,16 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
     try{ if('BarcodeDetector' in window) await native(); else await fallback(); }
     catch(e){ stop(); say(e&&e.name==='NotAllowedError'?'Camera is blocked. Allow camera access for this page in the browser settings, then reload.':'Could not start the camera ('+((e&&e.message)||e)+').','warn'); }
   }
+  $('file').onchange=async function(){
+    var f=this.files&&this.files[0]; this.value=''; if(!f) return; say('Reading barcode...','info');
+    try{
+      var code=null;
+      if('BarcodeDetector' in window&&window.createImageBitmap){ try{ var r=await new BarcodeDetector().detect(await createImageBitmap(f)); if(r.length) code=r[0].rawValue; }catch(e){} }
+      if(!code){ await loadZX(); var url=URL.createObjectURL(f);
+        try{ var hh=new Map(); hh.set(ZXing.DecodeHintType.TRY_HARDER,true); var res=await new ZXing.BrowserMultiFormatReader(hh).decodeFromImageUrl(url); code=res&&res.getText(); }catch(e){} finally{ URL.revokeObjectURL(url); } }
+      if(code){ lastCode=''; found(code); } else { say('No barcode found. Move closer, keep it flat and sharp, then try again.','bad'); beep(false); }
+    }catch(e){ say('Could not read the photo.','bad'); }
+  };
   $('close').onclick=function(){ stop(); try{ window.close(); }catch(e){} say('Scanner stopped. You can close this tab.','info'); };
   document.addEventListener('visibilitychange',function(){ if(document.hidden){ stop(); } else if(!running){ start(); } });
   window.addEventListener('pagehide',stop);
